@@ -81,7 +81,7 @@
     "deploy": "wrangler deploy",
     "dev": "wrangler dev",
     "generate": "tsx scripts/generate-did.ts",
-    "lint": "eslint src --ext .ts",
+    "lint": "eslint src",
     "test": "vitest run",
     "test:coverage": "vitest run --coverage",
     "test:e2e": "vitest run --config vitest.e2e.config.ts",
