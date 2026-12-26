@@ -43,18 +43,47 @@ interface Env {
 }
 
 interface Ai {
-  run(model: string, options: { text?: string[]; prompt?: string; stream?: boolean }): Promise<any>;
+  run(model: string, options: { text?: string[]; prompt?: string; stream?: boolean }): Promise<unknown>;
+}
+
+interface RoomMessage {
+  type?: string;
+  target?: string;
+  sessionId?: string;
+  messageId?: string;
+  a2aVersion?: string;
+  recipient?: { agentId?: string };
+  parts?: unknown[];
+  context?: unknown;
+  'x-adp'?: { sessionId?: string; toolsGranted?: string[] };
+  payload?: {
+    capabilities?: AgentInfo['capabilities'];
+    responder?: string;
+    tools?: string[];
+    memory?: string[];
+    tools_needed?: string[];
+    memory_needed?: string[];
+    sharedSecret?: string;
+    tools_offered?: string[];
+    [key: string]: unknown;
+  };
+  [key: string]: unknown;
+}
+
+interface StoredRoomState {
+  agents: Record<string, AgentInfo>;
+  sessions: Record<string, Session>;
 }
 
 export class ADPRoom extends DurableObject<Env> {
   private agents: Map<string, AgentInfo> = new Map();
   private sessions: Map<string, Session> = new Map();
-  private messageQueue: Map<string, any[]> = new Map();
+  private messageQueue: Map<string, RoomMessage[]> = new Map();
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
     ctx.blockConcurrencyWhile(async () => {
-      const stored = await ctx.storage.get<{ agents: any; sessions: any }>('room-state');
+      const stored = await ctx.storage.get<StoredRoomState>('room-state');
       if (stored) {
         this.agents = new Map(Object.entries(stored.agents));
         this.sessions = new Map(Object.entries(stored.sessions));
@@ -92,7 +121,7 @@ export class ADPRoom extends DurableObject<Env> {
     // Send current agent list to new joiner
     const agentList = Array.from(this.agents.entries())
       .filter(([d]) => d !== did)
-      .map(([d, a]) => ({
+      .map(([_d, a]) => ({
         did: a.did,
         displayName: a.displayName,
         capabilities: a.capabilities,
@@ -114,7 +143,7 @@ export class ADPRoom extends DurableObject<Env> {
    */
   async receiveMessage(senderDID: string, data: string): Promise<void> {
     try {
-      const message = JSON.parse(data);
+      const message = JSON.parse(data) as RoomMessage;
       this.handleMessage(senderDID, message);
     } catch (error) {
       console.error('Message parse error:', error);
@@ -132,16 +161,16 @@ export class ADPRoom extends DurableObject<Env> {
       }, did);
       
       // Clean up sessions involving this agent
-      for (const [sessionId, session] of this.sessions) {
+      for (const [_sessionId, session] of this.sessions) {
         if (session.initiator === did || session.responder === did) {
           session.status = 'revoked';
         }
       }
-      this.persist();
+      await this.persist();
     }
   }
 
-  private handleMessage(senderDID: string, message: any): void {
+  private handleMessage(senderDID: string, message: RoomMessage): void {
     switch (message.type) {
       case 'discover':
         this.handleDiscover(senderDID, message);
@@ -171,7 +200,7 @@ export class ADPRoom extends DurableObject<Env> {
         this.handleA2ATask(senderDID, message);
         break;
       case 'leave':
-        this.leave(senderDID);
+        void this.leave(senderDID);
         break;
       default:
         console.warn('Unknown message type:', message.type);
@@ -183,7 +212,7 @@ export class ADPRoom extends DurableObject<Env> {
    * through the ADP room; we validate, attach the ADP session context,
    * and forward to the recipient.
    */
-  private handleA2AMessage(senderDID: string, message: any): void {
+  private handleA2AMessage(senderDID: string, message: RoomMessage): void {
     const recipientDID = message.recipient?.agentId || message.target;
     if (!recipientDID || !this.agents.has(recipientDID)) {
       console.warn(`[A2A] Recipient ${recipientDID} not in room`);
@@ -207,12 +236,12 @@ export class ADPRoom extends DurableObject<Env> {
   }
 
   /** Public RPC — called by the worker's HTTP /a2a/tasks endpoint. */
-  async rpcA2AMessage(senderDID: string, message: any): Promise<void> {
+  async rpcA2AMessage(senderDID: string, message: RoomMessage): Promise<void> {
     this.handleA2AMessage(senderDID, message);
   }
 
   /** A2A task lifecycle — route tasks/send-style requests to the recipient. */
-  private handleA2ATask(senderDID: string, message: any): void {
+  private handleA2ATask(senderDID: string, message: RoomMessage): void {
     const recipientDID = message.recipient?.agentId || message.target;
     if (!recipientDID || !this.agents.has(recipientDID)) {
       console.warn(`[A2A] Task recipient ${recipientDID} not in room`);
@@ -223,11 +252,10 @@ export class ADPRoom extends DurableObject<Env> {
   }
 
   /** Find an active session between two agents (or empty). */
-  /** Find an active session between two agents (or empty). */
   private findSessionFor(a: string, b: string): string {
     for (const [sessionId, session] of this.sessions) {
-      if ((session.initiator === a && session.responder === b) ||
-          (session.initiator === b && session.responder === a) &&
+      if (((session.initiator === a && session.responder === b) ||
+          (session.initiator === b && session.responder === a)) &&
           session.status === 'active' && session.expiresAt > Date.now()) {
         return sessionId;
       }
@@ -235,7 +263,7 @@ export class ADPRoom extends DurableObject<Env> {
     return '';
   }
 
-  private handleDiscover(senderDID: string, message: any): void {
+  private handleDiscover(senderDID: string, _message: RoomMessage): void {
     const sender = this.agents.get(senderDID);
     if (sender) {
       this.sendToAgent(senderDID, {
@@ -243,7 +271,7 @@ export class ADPRoom extends DurableObject<Env> {
         protocol: 'adp-v1',
         agents: Array.from(this.agents.entries())
           .filter(([d]) => d !== senderDID)
-          .map(([d, a]) => ({
+          .map(([_d, a]) => ({
             did: a.did,
             displayName: a.displayName,
             capabilities: a.capabilities,
@@ -254,19 +282,19 @@ export class ADPRoom extends DurableObject<Env> {
     }
   }
 
-  private handleCapability(senderDID: string, message: any): void {
+  private handleCapability(senderDID: string, message: RoomMessage): void {
     const sender = this.agents.get(senderDID);
     if (sender) {
       sender.capabilities = message.payload?.capabilities || sender.capabilities;
-      this.persist();
+      void this.persist();
     }
   }
 
-  private handleSessionRequest(senderDID: string, message: any): void {
+  private handleSessionRequest(senderDID: string, message: RoomMessage): void {
     const targetDID = message.target || message.payload?.responder;
-    const target = this.agents.get(targetDID);
+    const target = targetDID ? this.agents.get(targetDID) : undefined;
     
-    if (!target) {
+    if (!target || !targetDID) {
       this.sendToAgent(senderDID, {
         type: 'session-reject',
         protocol: 'adp-v1',
@@ -289,7 +317,7 @@ export class ADPRoom extends DurableObject<Env> {
     };
 
     this.sessions.set(sessionId, session);
-    this.persist();
+    void this.persist();
 
     // Forward to target
     this.sendToAgent(targetDID, {
@@ -304,16 +332,16 @@ export class ADPRoom extends DurableObject<Env> {
     });
   }
 
-  private handleSessionAccept(senderDID: string, message: any): void {
+  private handleSessionAccept(senderDID: string, message: RoomMessage): void {
     const sessionId = message.sessionId;
-    const session = this.sessions.get(sessionId);
+    const session = sessionId ? this.sessions.get(sessionId) : undefined;
     
-    if (!session || session.responder !== senderDID) {
+    if (!session || !sessionId || session.responder !== senderDID) {
       return;
     }
 
     session.status = 'active';
-    this.persist();
+    void this.persist();
 
     // Notify initiator
     this.sendToAgent(session.initiator, {
@@ -327,13 +355,13 @@ export class ADPRoom extends DurableObject<Env> {
     });
   }
 
-  private handleSessionConfirm(senderDID: string, message: any): void {
+  private handleSessionConfirm(senderDID: string, message: RoomMessage): void {
     const sessionId = message.sessionId;
-    const session = this.sessions.get(sessionId);
+    const session = sessionId ? this.sessions.get(sessionId) : undefined;
     
-    if (session && session.initiator === senderDID) {
+    if (session && sessionId && session.initiator === senderDID) {
       session.status = 'active';
-      this.persist();
+      void this.persist();
 
       // Notify responder
       this.sendToAgent(session.responder, {
@@ -344,8 +372,9 @@ export class ADPRoom extends DurableObject<Env> {
     }
   }
 
-  private handleToolShare(senderDID: string, message: any): void {
+  private handleToolShare(senderDID: string, message: RoomMessage): void {
     const targetDID = message.target;
+    if (!targetDID) return;
     this.sendToAgent(targetDID, {
       type: 'tool-grant',
       protocol: 'adp-v1',
@@ -354,8 +383,9 @@ export class ADPRoom extends DurableObject<Env> {
     });
   }
 
-  private handleMemoryGrant(senderDID: string, message: any): void {
+  private handleMemoryGrant(senderDID: string, message: RoomMessage): void {
     const targetDID = message.target;
+    if (!targetDID) return;
     this.sendToAgent(targetDID, {
       type: 'memory-grant',
       protocol: 'adp-v1',
@@ -364,7 +394,7 @@ export class ADPRoom extends DurableObject<Env> {
     });
   }
 
-  private sendToAgent(did: string, message: any): void {
+  private sendToAgent(did: string, message: RoomMessage): void {
     const agent = this.agents.get(did);
     if (agent && agent.ws.readyState === WS_OPEN) {
       agent.ws.send(JSON.stringify(message));
@@ -376,7 +406,7 @@ export class ADPRoom extends DurableObject<Env> {
     }
   }
 
-  private broadcast(message: any, excludeDID?: string): void {
+  private broadcast(message: RoomMessage, excludeDID?: string): void {
     for (const [did, agent] of this.agents) {
       if (did !== excludeDID && agent.ws.readyState === WS_OPEN) {
         agent.ws.send(JSON.stringify(message));

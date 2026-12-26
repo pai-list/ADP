@@ -1,7 +1,7 @@
 // Minimal WebSocket test worker with DO export
 export class ADPRoom {
   // Minimal DO for migration compatibility
-  async fetch(request: Request): Promise<Response> {
+  async fetch(_request: Request): Promise<Response> {
     return new Response('DO not used in test');
   }
 }
